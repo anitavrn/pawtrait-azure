@@ -1,62 +1,42 @@
 pipeline {
     agent any
-    
+
     environment {
-        DOCKER_IMAGE = 'pioaprilio/pawtrait-app'
-        DOCKER_TAG = "${BUILD_NUMBER}"
-        DOCKER_REGISTRY = 'docker.io'
-        AZURE_APP_NAME = 'pawtraitid'
-        AZURE_RESOURCE_GROUP = 'pawtraitid_group-802e'
+        DOCKER_IMAGE = 'pawtrait-app'
+        DOCKER_TAG   = "${BUILD_NUMBER}"
     }
-    
+
     stages {
+
         stage('Checkout') {
             steps {
-                echo 'Checking out source code...'
+                echo 'Checkout source code'
                 checkout scm
             }
         }
-        
-        stage('Setup Environment') {
+
+        stage('PHP Syntax Check') {
             steps {
-                echo 'Setting up environment...'
+                echo 'Running PHP lint...'
                 script {
                     if (isUnix()) {
                         sh '''
-                            if [ ! -f .env ]; then
-                                cp .env.example .env
-                                echo "Created .env from .env.example"
-                            fi
+                            php -v
+                            find . -name "*.php" -not -path "./vendor/*" | xargs -n 1 php -l
                         '''
                     } else {
                         bat '''
-                            if not exist .env (
-                                copy .env.example .env
-                                echo Created .env from .env.example
-                            )
+                            php -v
+                            for /f "delims=" %%f in ('dir /s /b *.php ^| findstr /v /i "vendor"') do php -l "%%f"
                         '''
                     }
                 }
             }
         }
-        
-        stage('Code Quality') {
-            steps {
-                echo 'Running code quality checks...'
-                script {
-                    if (isUnix()) {
-                        sh 'find . -name "*.php" -not -path "./vendor/*" | head -20 | xargs -I {} php -l {}'
-                    } else {
-                        // Skip folder vendor biar gak error path too long di Windows
-                        bat 'for /f "usebackq tokens=*" %%f in (`dir /s /b *.php ^| findstr /v /i "vendor"`) do php -l "%%f"'
-                    }
-                }
-            }
-        }
-        
+
         stage('Install Dependencies') {
             steps {
-                echo 'Installing dependencies...'
+                echo 'Installing Composer dependencies'
                 script {
                     if (isUnix()) {
                         sh 'composer install --no-dev --prefer-dist'
@@ -66,7 +46,7 @@ pipeline {
                 }
             }
         }
-        
+
         stage('Build Docker Image') {
             steps {
                 echo 'Building Docker image...'
@@ -85,84 +65,40 @@ pipeline {
                 }
             }
         }
-        
-        stage('Test') {
+
+        stage('Docker Integration Test') {
             steps {
-                echo 'Running tests...'
+                echo 'Running Docker Compose tests...'
                 script {
                     if (isUnix()) {
                         sh '''
                             docker-compose up -d db
                             sleep 15
-                            # Pakai docker-compose run biar network & env otomatis bener
+
+                            docker-compose run --rm app php -v
                             docker-compose run --rm app php -r "echo 'PHP Configuration OK';"
-                            docker-compose down
+
+                            docker-compose down -v
                         '''
                     } else {
                         bat '''
                             docker-compose up -d db
                             timeout /t 15 /nobreak
-                            docker-compose run --rm app php -r "echo 'PHP Configuration OK';"
-                            docker-compose down
+
+                            docker-compose run --rm app php -v
+                            docker-compose run --rm app php -r "echo PHP Configuration OK;"
+
+                            docker-compose down -v
                         '''
                     }
                 }
             }
         }
-        
-        stage('Push to Docker Hub') {
-            when {
-                branch 'Azure'
-            }
-            steps {
-                echo 'Pushing to Docker Hub...'
-                withCredentials([usernamePassword(
-                    credentialsId: 'docker-registry-credentials',
-                    usernameVariable: 'DOCKER_USER',
-                    passwordVariable: 'DOCKER_PASS'
-                )]) {
-                    script {
-                        if (isUnix()) {
-                            sh '''
-                                echo $DOCKER_PASS | docker login ${DOCKER_REGISTRY} -u $DOCKER_USER --password-stdin
-                                docker push ${DOCKER_IMAGE}:${DOCKER_TAG}
-                                docker push ${DOCKER_IMAGE}:latest
-                            '''
-                        } else {
-                            bat """
-                                docker login ${DOCKER_REGISTRY} -u %DOCKER_USER% -p %DOCKER_PASS%
-                                docker push ${DOCKER_IMAGE}:${DOCKER_TAG}
-                                docker push ${DOCKER_IMAGE}:latest
-                            """
-                        }
-                    }
-                }
-            }
-        }
-        
-        stage('Deploy to Azure') {
-            when {
-                branch 'Azure'
-            }
-            steps {
-                echo 'Triggering Azure Web App Update...'
-                script {
-                    // Pakai kredensial Azure CLI kalau sudah ada di Jenkins
-                    // Jika belum, Azure Web App akan otomatis narik jika "Continuous Deployment" di Webhook sudah aktif
-                    echo "Deployment triggered for Azure Web App: ${AZURE_APP_NAME}"
-                    if (isUnix()) {
-                        sh "az webapp config container set --name ${AZURE_APP_NAME} --resource-group ${AZURE_RESOURCE_GROUP} --docker-custom-image-name ${DOCKER_IMAGE}:latest"
-                    } else {
-                        bat "az webapp config container set --name ${AZURE_APP_NAME} --resource-group ${AZURE_RESOURCE_GROUP} --docker-custom-image-name ${DOCKER_IMAGE}:latest"
-                    }
-                }
-            }
-        }
     }
-    
+
     post {
         always {
-            echo 'Cleaning up...'
+            echo 'Cleaning up Docker resources'
             script {
                 if (isUnix()) {
                     sh 'docker system prune -f || true'
@@ -172,10 +108,10 @@ pipeline {
             }
         }
         success {
-            echo 'Pipeline completed successfully!'
+            echo 'Jenkins CI SUCCESS — Azure will build Docker from GitHub'
         }
         failure {
-            echo 'Pipeline failed!'
+            echo 'Jenkins CI FAILED — Fix code before pushing'
         }
     }
 }
